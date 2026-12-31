@@ -5,6 +5,7 @@ Production-ready with error handling, logging, and retry logic
 """
 
 import os
+import re
 import sys
 import logging
 import json
@@ -331,6 +332,13 @@ class MySQLDatabase:
             logger.error(f"Failed to create connection pool: {e}")
             raise
     
+    @staticmethod
+    def _validate_sql_identifier(name: str) -> str:
+        """Validate MySQL table/column identifiers to prevent SQL injection."""
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', name):
+            raise ValueError(f"Unsafe SQL identifier rejected: {name!r}")
+        return name
+
     def insert_data(self, data: List[Dict], table_name: str) -> int:
         """
         Insert data into MySQL table
@@ -349,24 +357,25 @@ class MySQLDatabase:
         failed_count = 0
         
         try:
+            safe_table = self._validate_sql_identifier(table_name)
             connection = self.pool.get_connection()
             cursor = connection.cursor()
             
-            # Get column info from first row
-            columns = list(data[0].keys())
-            columns = [col.replace(' ', '_') for col in columns]  # Sanitize column names
+            # Get column info from first row and validate every SQL identifier
+            raw_columns = list(data[0].keys())
+            columns = [self._validate_sql_identifier(col.replace(' ', '_')) for col in raw_columns]
             placeholders = ', '.join(['%s'] * len(columns))
             columns_str = ', '.join([f'`{col}`' for col in columns])
             
-            # Build INSERT query
-            query = f"INSERT INTO `{table_name}` ({columns_str}) VALUES ({placeholders})"
+            # Build INSERT query with validated identifiers and parameterized values
+            query = f"INSERT INTO `{safe_table}` ({columns_str}) VALUES ({placeholders})"
             
-            logger.info(f"Inserting data into table: {table_name}")
+            logger.info(f"Inserting data into table: {safe_table}")
             
             # Insert rows with error handling
             for row_idx, row in enumerate(data, start=1):
                 try:
-                    values = tuple(row.get(col.replace('_', ' '), None) for col in columns)
+                    values = tuple(row.get(raw_col, None) for raw_col in raw_columns)
                     cursor.execute(query, values)
                     inserted_count += 1
                     
@@ -405,9 +414,10 @@ class MySQLDatabase:
         cursor = None
         
         try:
+            safe_table = self._validate_sql_identifier(table_name)
             connection = self.pool.get_connection()
             cursor = connection.cursor()
-            cursor.execute(f"SHOW TABLES LIKE '{table_name}'")
+            cursor.execute("SHOW TABLES LIKE %s", (safe_table,))
             return cursor.fetchone() is not None
         except Exception as e:
             logger.error(f"Error checking table existence: {e}")
